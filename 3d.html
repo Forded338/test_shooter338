@@ -372,7 +372,7 @@ const ITEMS = {
     range: 500,
     auto: false,
     ammoLoadedMax: 10,
-    ammoCarriedMax: 0, // Только 10 готовых патронов Loaded
+    ammoCarriedMax: 0,
     fullAmmoPrice: 500
   },
   m249: {
@@ -424,7 +424,7 @@ const ITEMS = {
   }
 };
 
-// ================= ОБЩЕЕ СОХРАНЕНИЕ ПРОГРЕССА (ВСЕ РЕЖИМЫ И СЕРВЕРЫ) =================
+// ================= ОБЩЕЕ СОХРАНЕНИЕ ПРОГРЕССА =================
 const SAVE_KEY = 'ffa_3d_shooter_global_save_v1';
 
 function createDefaultAmmoState() {
@@ -442,6 +442,7 @@ function createDefaultAmmoState() {
 
 let playerState = {
   hp: 100,
+  alive: true,
   money: 800,
   kills: 0,
   inventory: ['knife'],
@@ -495,12 +496,11 @@ loadProgress();
 updateMenuStats();
 
 // ================= СОСТОЯНИЕ РЕЖИМА И СЕТИ =================
-// gameMode: null (меню), 'bots' (оффлайн фарм ботов), 'online' (онлайн с игроками)
-let gameMode = null;
+let gameMode = null; // null | 'bots' | 'online'
 let currentServerName = '';
 
 const socket = typeof io === 'function' ? io() : null;
-const remotePlayers = new Map(); // id -> { group, legs, body, head, hp }
+const remotePlayers = new Map(); // id -> { group, weaponMount, currentWeaponId, hp, alive }
 const remoteHitMeshes = [];
 
 // ================= ИНИЦИАЛИЗАЦИЯ THREE.JS =================
@@ -559,13 +559,11 @@ function addBoxObstacle(x, y, z, w, h, d, color) {
   });
 }
 
-// Границы карты
 addBoxObstacle(0, 0, -80, 160, 8, 2, 0x3b3b3b);
 addBoxObstacle(0, 0, 80, 160, 8, 2, 0x3b3b3b);
 addBoxObstacle(-80, 0, 0, 2, 8, 160, 0x3b3b3b);
 addBoxObstacle(80, 0, 0, 2, 8, 160, 0x3b3b3b);
 
-// Препятствия и укрытия
 addBoxObstacle(0, 0, -15, 8, 3.5, 2, 0x8d6e63);
 addBoxObstacle(-14, 0, -8, 3, 2.5, 3, 0xb08d57);
 addBoxObstacle(14, 0, -10, 4, 4, 4, 0x607d8b);
@@ -676,26 +674,31 @@ function createGrenadeModel(colorHex) {
   return g;
 }
 
-const itemModels = {
-  knife: createKnifeModel(),
-  glock: createGlockModel(),
-  deagle: createDeagleModel(),
-  ak47: createAK47Model(),
-  awp: createAWPModel(),
-  m249: createM249Model(),
-  he_grenade: createGrenadeModel(0x3b6e2c),
-  smoke_grenade: createGrenadeModel(0x5c6670),
-  flashbang: createGrenadeModel(0xd9dee3)
+const modelFactories = {
+  knife: createKnifeModel,
+  glock: createGlockModel,
+  deagle: createDeagleModel,
+  ak47: createAK47Model,
+  awp: createAWPModel,
+  m249: createM249Model,
+  he_grenade: () => createGrenadeModel(0x3b6e2c),
+  smoke_grenade: () => createGrenadeModel(0x5c6670),
+  flashbang: () => createGrenadeModel(0xd9dee3)
 };
+
+function buildItemModel(itemId) {
+  const factory = modelFactories[itemId] || modelFactories.knife;
+  return factory();
+}
 
 let currentWeaponMesh = null;
 function equipItemModel(itemId) {
   if (currentWeaponMesh) weaponHolder.remove(currentWeaponMesh);
-  currentWeaponMesh = itemModels[itemId] || itemModels.knife;
+  currentWeaponMesh = buildItemModel(itemId);
   weaponHolder.add(currentWeaponMesh);
 }
 
-// ================= БОТЫ (ДЛЯ РЕЖИМА "ФАРМ БОТОВ") =================
+// ================= БОТЫ (РЕЖИМ "ФАРМ БОТОВ") =================
 const bots = [];
 const botHitMeshes = [];
 
@@ -724,8 +727,12 @@ function createHumanoidModel(legColor, bodyColor, headColor) {
   head.position.y = 1.675;
   head.castShadow = true;
 
-  group.add(legs, body, head);
-  return { group, legs, body, head };
+  const weaponMount = new THREE.Group();
+  weaponMount.position.set(0.42, 1.15, -0.35);
+  weaponMount.scale.setScalar(1.35);
+
+  group.add(legs, body, head, weaponMount);
+  return { group, legs, body, head, weaponMount };
 }
 
 function initBots() {
@@ -760,18 +767,43 @@ function clearBots() {
   botHitMeshes.length = 0;
 }
 
-// ================= СЕТЕВЫЕ ИГРОКИ (ДЛЯ РЕЖИМА "ИГРАТЬ") =================
+// ================= СЕТЕВЫЕ ИГРОКИ (ВИДЯТ ОРУЖИЕ ДРУГ ДРУГА) =================
+function setRemotePlayerWeapon(rp, weaponId) {
+  const wId = weaponId && ITEMS[weaponId] ? weaponId : 'knife';
+  if (rp.currentWeaponId === wId && rp.weaponMesh) return;
+  if (rp.weaponMesh) {
+    rp.weaponMount.remove(rp.weaponMesh);
+  }
+  rp.weaponMesh = buildItemModel(wId);
+  rp.weaponMount.add(rp.weaponMesh);
+  rp.currentWeaponId = wId;
+}
+
+function setRemotePlayerAlive(rp, isAlive) {
+  rp.alive = Boolean(isAlive);
+  rp.group.visible = rp.alive;
+}
+
 function addRemotePlayer(pData) {
   if (remotePlayers.has(pData.id)) return;
   const model = createHumanoidModel(0x1f618d, 0x2980b9, 0xf1c27d);
   model.group.position.set(pData.pos?.x || 0, 0, pData.pos?.z || 0);
+  if (typeof pData.yaw === 'number') model.group.rotation.y = pData.yaw;
   scene.add(model.group);
 
   const rp = {
     id: pData.id,
     group: model.group,
-    hp: pData.hp || 100
+    weaponMount: model.weaponMount,
+    weaponMesh: null,
+    currentWeaponId: null,
+    hp: pData.hp ?? 100,
+    alive: pData.alive !== false
   };
+
+  setRemotePlayerWeapon(rp, pData.weaponId || 'knife');
+  setRemotePlayerAlive(rp, rp.alive);
+
   model.legs.userData = { remotePlayerId: pData.id, part: 'legs' };
   model.body.userData = { remotePlayerId: pData.id, part: 'body' };
   model.head.userData = { remotePlayerId: pData.id, part: 'head' };
@@ -844,8 +876,9 @@ function throwGrenade(item, dir) {
   });
 }
 
-// Светошумовая граната: в радиусе 14 м экран полностью белый (#ffffff, opacity: 1)
+// Flashbang: в радиусе 14 м экран полностью белый у всех задетых игроков
 function triggerFlashbang(pos, radius, duration) {
+  if (!playerState.alive) return;
   const dist = camera.position.distanceTo(pos);
   if (dist <= radius) {
     flashOverlay.style.transition = 'none';
@@ -860,7 +893,7 @@ function triggerFlashbang(pos, radius, duration) {
 
 function spawnSmokeCloud(pos, radius, duration) {
   const group = new THREE.Group();
-  group.position.copy(pos);
+  group.position.set(pos.x, pos.y, pos.z);
   const puffMat = new THREE.MeshStandardMaterial({
     color: 0xd8dee9,
     transparent: true,
@@ -905,11 +938,13 @@ function detonateHE(pos, item) {
     });
   } else if (gameMode === 'online' && socket) {
     remotePlayers.forEach((rp, id) => {
+      if (!rp.alive) return;
       const center = rp.group.position.clone().add(new THREE.Vector3(0, 0.9, 0));
       const dist = center.distanceTo(pos);
       if (dist <= item.radius) {
         const randDmg = item.dmgMin + Math.random() * (item.dmgMax - item.dmgMin);
         const falloff = Math.max(0.25, 1 - dist / (item.radius * 1.15));
+        setRemotePlayerAlive(rp, false);
         socket.emit('player_hit', {
           targetId: id,
           damage: +(randDmg * falloff).toFixed(2),
@@ -920,7 +955,7 @@ function detonateHE(pos, item) {
   }
 }
 
-// ================= СТРЕЛЬБА, ПЕРЕЗАРЯДКА И УРОН =================
+// ================= СТРЕЛЬБА, ПЕРЕЗАРЯДКА И МГНОВЕННАЯ СМЕРТЬ =================
 let lastShotTime = 0;
 let isFiring = false;
 let recoilAnim = 0;
@@ -942,7 +977,7 @@ function getActiveItem() {
 
 function rewardKill() {
   playerState.kills += 1;
-  playerState.money += 250; // $250 за фраг
+  playerState.money += 250;
   saveProgress();
   updateHUD();
   showHitMessage('УБИЙСТВО! +$250', '#00ff66');
@@ -978,19 +1013,22 @@ function handleHitTarget(userData, weapon) {
     const { dmg, label } = calcPartDamage(weapon, userData.part);
     applyBotDamage(userData.bot, dmg, label);
   } else if (userData.remotePlayerId && gameMode === 'online' && socket) {
+    const rp = remotePlayers.get(userData.remotePlayerId);
+    if (!rp || !rp.alive) return;
     const { dmg, label } = calcPartDamage(weapon, userData.part);
-    showHitMessage(`${label} -${dmg} HP`, label.includes('ГОЛОВА') ? '#ff3b3b' : '#ffeb3b');
+    setRemotePlayerAlive(rp, false);
     socket.emit('player_hit', {
       targetId: userData.remotePlayerId,
       damage: dmg,
       part: userData.part
     });
+    showHitMessage(`${label} -${dmg} HP`, label.includes('ГОЛОВА') ? '#ff3b3b' : '#ffeb3b');
   }
 }
 
 function reloadActiveWeapon() {
   const item = getActiveItem();
-  if (item.type !== 'weapon' || item.id === 'knife') return;
+  if (item.type !== 'weapon' || item.id === 'knife' || item.ammoCarriedMax <= 0) return;
   const a = playerState.ammo[item.id];
   if (!a) return;
   const needed = item.ammoLoadedMax - a.loaded;
@@ -1009,7 +1047,7 @@ const raycaster = new THREE.Raycaster();
 const activeTargetMeshes = () => (gameMode === 'bots' ? botHitMeshes : remoteHitMeshes);
 
 function tryShoot() {
-  if (!gameMode) return;
+  if (!gameMode || !playerState.alive) return;
   const item = getActiveItem();
   const now = performance.now();
   const delayMs = item.type === 'grenade' ? 500 : (60000 / item.rpm);
@@ -1084,6 +1122,7 @@ const player = {
 
 function respawnLocalPlayer() {
   playerState.hp = 100;
+  playerState.alive = true;
   const rx = (Math.random() - 0.5) * 60;
   const rz = (Math.random() - 0.5) * 60;
   player.pos.set(rx, 1.7, rz);
@@ -1190,13 +1229,13 @@ window.addEventListener('mouseup', () => { isFiring = false; });
 
 document.getElementById('jump-btn').addEventListener('touchstart', e => {
   e.preventDefault();
-  if (player.onGround) { player.velY = 6.5; player.onGround = false; }
+  if (player.onGround && playerState.alive) { player.velY = 6.5; player.onGround = false; }
 }, { passive: false });
 
 const keys = {};
 window.addEventListener('keydown', e => {
   keys[e.code] = true;
-  if (!gameMode) return;
+  if (!gameMode || !playerState.alive) return;
   if (e.code === 'Space' && player.onGround) { player.velY = 6.5; player.onGround = false; }
   if (e.code === 'KeyR') reloadActiveWeapon();
   if (e.code.startsWith('Digit')) {
@@ -1230,10 +1269,24 @@ const hudEl = document.getElementById('hud');
 const serversModalEl = document.getElementById('servers-modal');
 const createFormEl = document.getElementById('create-server-form');
 
+function syncPlayerStateNow() {
+  if (gameMode === 'online' && socket) {
+    socket.emit('player_update', {
+      pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z },
+      yaw: player.yaw,
+      pitch: player.pitch,
+      weaponId: getActiveItem().id,
+      hp: playerState.hp,
+      alive: playerState.alive
+    });
+  }
+}
+
 function enterGameMode(mode, serverTitle = '') {
   gameMode = mode;
   currentServerName = serverTitle;
   playerState.hp = 100;
+  playerState.alive = true;
   player.pos.set(0, 1.7, 5);
   player.velY = 0;
 
@@ -1252,6 +1305,7 @@ function enterGameMode(mode, serverTitle = '') {
   }
 
   updateHUD();
+  syncPlayerStateNow();
 }
 
 function exitToMainMenu() {
@@ -1318,7 +1372,6 @@ document.getElementById('confirm-create-server').onclick = () => {
 
 document.getElementById('menu-btn-hud').onclick = exitToMainMenu;
 
-// События Socket.io
 if (socket) {
   socket.on('rooms_list', list => {
     const container = document.getElementById('servers-list');
@@ -1378,10 +1431,20 @@ if (socket) {
       addRemotePlayer(pData);
       rp = remotePlayers.get(pData.id);
     }
-    if (rp && pData.pos) {
-      rp.group.position.set(pData.pos.x, 0, pData.pos.z);
-      if (typeof pData.yaw === 'number') rp.group.rotation.y = pData.yaw;
-      if (typeof pData.hp === 'number') rp.hp = pData.hp;
+    if (!rp) return;
+    if (pData.pos) rp.group.position.set(pData.pos.x, 0, pData.pos.z);
+    if (typeof pData.yaw === 'number') rp.group.rotation.y = pData.yaw;
+    if (typeof pData.hp === 'number') rp.hp = pData.hp;
+    if (typeof pData.alive === 'boolean') setRemotePlayerAlive(rp, pData.alive);
+    if (pData.weaponId) setRemotePlayerWeapon(rp, pData.weaponId);
+  });
+
+  socket.on('player_killed_state', ({ id, alive, hp }) => {
+    if (gameMode !== 'online') return;
+    const rp = remotePlayers.get(id);
+    if (rp) {
+      rp.hp = typeof hp === 'number' ? hp : 0;
+      setRemotePlayerAlive(rp, Boolean(alive));
     }
   });
 
@@ -1399,11 +1462,14 @@ if (socket) {
     );
   });
 
-  socket.on('take_damage', ({ damage, part, hp }) => {
-    if (gameMode !== 'online') return;
-    playerState.hp = typeof hp === 'number' ? hp : Math.max(0, +(playerState.hp - damage).toFixed(2));
-    updateHUD();
-    showHitMessage(`Получено -${damage} HP (${part})`, '#ff5252');
+  socket.on('remote_smoke', ({ pos, radius, duration }) => {
+    if (gameMode !== 'online' || !pos) return;
+    spawnSmokeCloud(new THREE.Vector3(pos.x, pos.y, pos.z), radius || 7.5, duration || 7.5);
+  });
+
+  socket.on('remote_flashbang', ({ pos, radius, duration }) => {
+    if (gameMode !== 'online' || !pos) return;
+    triggerFlashbang(new THREE.Vector3(pos.x, pos.y, pos.z), radius || 14.0, duration || 4.0);
   });
 
   socket.on('kill_confirmed', ({ reward }) => {
@@ -1416,11 +1482,15 @@ if (socket) {
   });
 
   socket.on('player_died', () => {
-    if (gameMode !== 'online') return;
-    showHitMessage('Вас убили! Возрождение...', '#ff4d4d');
+    if (gameMode !== 'online' || !playerState.alive) return;
+    playerState.alive = false;
+    playerState.hp = 0;
+    isFiring = false;
+    updateHUD();
+    showHitMessage('Вас убили! Возрождение через 3 сек...', '#ff4d4d');
     setTimeout(() => {
       if (gameMode === 'online') respawnLocalPlayer();
-    }, 2000);
+    }, 3000);
   });
 }
 
@@ -1432,6 +1502,7 @@ function selectSlot(index) {
   playerState.activeSlot = index;
   saveProgress();
   updateHUD();
+  syncPlayerStateNow();
 }
 
 function updateHUD() {
@@ -1532,6 +1603,7 @@ function renderShop() {
           saveProgress();
           updateHUD();
           renderShop();
+          syncPlayerStateNow();
         };
       }
       card.appendChild(btn);
@@ -1573,6 +1645,7 @@ function renderShop() {
           saveProgress();
           updateHUD();
           renderShop();
+          syncPlayerStateNow();
         };
       }
       card.appendChild(btn);
@@ -1624,6 +1697,7 @@ document.getElementById('reset-save').onclick = () => {
   localStorage.removeItem(SAVE_KEY);
   playerState = {
     hp: 100,
+    alive: true,
     money: 800,
     kills: 0,
     inventory: ['knife'],
@@ -1633,6 +1707,7 @@ document.getElementById('reset-save').onclick = () => {
   saveProgress();
   updateHUD();
   renderShop();
+  syncPlayerStateNow();
 };
 
 updateHUD();
@@ -1651,7 +1726,7 @@ function animate() {
   if (gameMode) {
     const activeItem = getActiveItem();
 
-    if (isFiring && activeItem.type === 'weapon' && activeItem.auto) {
+    if (playerState.alive && isFiring && activeItem.type === 'weapon' && activeItem.auto) {
       tryShoot();
     }
 
@@ -1666,48 +1741,43 @@ function animate() {
       }
     }
 
-    const moveSpeed = Math.max(4.8, 8.2 - activeItem.massKg * 0.34);
+    if (playerState.alive) {
+      const moveSpeed = Math.max(4.8, 8.2 - activeItem.massKg * 0.34);
 
-    let forwardInput = -moveInput.y;
-    let rightInput = moveInput.x;
-    if (keys['KeyW']) forwardInput += 1;
-    if (keys['KeyS']) forwardInput -= 1;
-    if (keys['KeyD']) rightInput += 1;
-    if (keys['KeyA']) rightInput -= 1;
+      let forwardInput = -moveInput.y;
+      let rightInput = moveInput.x;
+      if (keys['KeyW']) forwardInput += 1;
+      if (keys['KeyS']) forwardInput -= 1;
+      if (keys['KeyD']) rightInput += 1;
+      if (keys['KeyA']) rightInput -= 1;
 
-    const sinY = Math.sin(player.yaw);
-    const cosY = Math.cos(player.yaw);
+      const sinY = Math.sin(player.yaw);
+      const cosY = Math.cos(player.yaw);
 
-    const vx = (-sinY * forwardInput + cosY * rightInput) * moveSpeed;
-    const vz = (-cosY * forwardInput - sinY * rightInput) * moveSpeed;
+      const vx = (-sinY * forwardInput + cosY * rightInput) * moveSpeed;
+      const vz = (-cosY * forwardInput - sinY * rightInput) * moveSpeed;
 
-    const nextX = player.pos.x + vx * dt;
-    const nextZ = player.pos.z + vz * dt;
-    if (!checkCollision(nextX, player.pos.z)) player.pos.x = nextX;
-    if (!checkCollision(player.pos.x, nextZ)) player.pos.z = nextZ;
+      const nextX = player.pos.x + vx * dt;
+      const nextZ = player.pos.z + vz * dt;
+      if (!checkCollision(nextX, player.pos.z)) player.pos.x = nextX;
+      if (!checkCollision(player.pos.x, nextZ)) player.pos.z = nextZ;
 
-    player.velY -= 18 * dt;
-    player.pos.y += player.velY * dt;
-    if (player.pos.y <= 1.7) {
-      player.pos.y = 1.7;
-      player.velY = 0;
-      player.onGround = true;
+      player.velY -= 18 * dt;
+      player.pos.y += player.velY * dt;
+      if (player.pos.y <= 1.7) {
+        player.pos.y = 1.7;
+        player.velY = 0;
+        player.onGround = true;
+      }
     }
 
     camera.position.copy(player.pos);
     camera.rotation.y = player.yaw;
     camera.rotation.x = player.pitch;
 
-    // Отправка координат в онлайн-сервер (~20 раз/сек)
     if (gameMode === 'online' && socket && now - lastNetSync > 50) {
       lastNetSync = now;
-      socket.emit('player_update', {
-        pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z },
-        yaw: player.yaw,
-        pitch: player.pitch,
-        weaponId: activeItem.id,
-        hp: playerState.hp
-      });
+      syncPlayerStateNow();
     }
   }
 
@@ -1718,11 +1788,9 @@ function animate() {
     const nextPos = b.pos.clone().addScaledVector(b.dir, stepDist);
 
     let hitSomething = false;
-    const wallHits = (() => {
-      raycaster.set(b.pos, b.dir);
-      raycaster.far = stepDist;
-      return raycaster.intersectObjects(obstacles.map(o => o.mesh), false);
-    })();
+    raycaster.set(b.pos, b.dir);
+    raycaster.far = stepDist;
+    const wallHits = raycaster.intersectObjects(obstacles.map(o => o.mesh), false);
     const wallDist = wallHits.length > 0 ? wallHits[0].distance : Infinity;
 
     if (b.isLocal && gameMode) {
@@ -1771,8 +1839,22 @@ function animate() {
         detonateHE(g.pos, g.item);
       } else if (g.item.id === 'smoke_grenade') {
         spawnSmokeCloud(g.pos, g.item.radius, g.item.duration);
+        if (gameMode === 'online' && socket) {
+          socket.emit('spawn_smoke', {
+            pos: { x: g.pos.x, y: g.pos.y, z: g.pos.z },
+            radius: g.item.radius,
+            duration: g.item.duration
+          });
+        }
       } else if (g.item.id === 'flashbang') {
         triggerFlashbang(g.pos, g.item.radius, g.item.duration);
+        if (gameMode === 'online' && socket) {
+          socket.emit('trigger_flash', {
+            pos: { x: g.pos.x, y: g.pos.y, z: g.pos.z },
+            radius: g.item.radius,
+            duration: g.item.duration
+          });
+        }
       }
       activeGrenades.splice(i, 1);
     }
