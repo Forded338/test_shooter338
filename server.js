@@ -172,8 +172,6 @@ io.on('connection', socket => {
     if (typeof data.yaw === 'number') p.yaw = data.yaw;
     if (typeof data.pitch === 'number') p.pitch = data.pitch;
     if (data.weaponId) p.weaponId = data.weaponId;
-    if (typeof data.hp === 'number') p.hp = data.hp;
-    if (typeof data.alive === 'boolean') p.alive = data.alive;
 
     socket.to(room.id).emit('player_moved', {
       id: socket.id,
@@ -215,36 +213,57 @@ io.on('connection', socket => {
     });
   });
 
-  // Моментальная смерть игрока при попадании (как у ботов)
+  // Честный подсчёт 100 HP и моментальная смерть при hp <= 0 (как у ботов)
   socket.on('player_hit', ({ targetId, damage, part } = {}) => {
     const roomId = socket.data.roomId;
-    if (!roomId || !targetId) return;
+    if (!roomId || !targetId || typeof damage !== 'number' || damage <= 0) return;
     const room = rooms.get(roomId);
     if (!room) return;
     const target = room.players.get(targetId);
     if (!target || !target.alive) return;
 
-    target.alive = false;
-    target.hp = 0;
+    target.hp = Math.max(0, +(target.hp - damage).toFixed(2));
 
-    socket.emit('kill_confirmed', {
-      victimId: targetId,
-      reward: 250,
+    socket.emit('hit_confirmed', {
+      targetId,
+      damage,
       part: part || 'body',
-      damage: typeof damage === 'number' ? damage : 100
+      remainingHp: target.hp
     });
 
-    io.to(targetId).emit('player_died', {
-      attackerId: socket.id,
-      part: part || 'body',
-      damage: typeof damage === 'number' ? damage : 100
-    });
+    if (target.hp > 0) {
+      io.to(targetId).emit('take_damage', {
+        attackerId: socket.id,
+        damage,
+        part: part || 'body',
+        hp: target.hp
+      });
+      io.to(roomId).emit('player_health_update', {
+        id: targetId,
+        hp: target.hp,
+        alive: true
+      });
+    } else {
+      target.alive = false;
+      target.hp = 0;
 
-    io.to(roomId).emit('player_killed_state', {
-      id: targetId,
-      alive: false,
-      hp: 0
-    });
+      socket.emit('kill_confirmed', {
+        victimId: targetId,
+        reward: 250
+      });
+
+      io.to(targetId).emit('player_died', {
+        attackerId: socket.id,
+        part: part || 'body',
+        damage
+      });
+
+      io.to(roomId).emit('player_health_update', {
+        id: targetId,
+        hp: 0,
+        alive: false
+      });
+    }
   });
 
   socket.on('player_respawn', pos => {
