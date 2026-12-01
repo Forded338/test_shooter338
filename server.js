@@ -213,13 +213,18 @@ io.on('connection', socket => {
     });
   });
 
-  // Честный подсчёт 100 HP и моментальная смерть при hp <= 0 (как у ботов)
+  // Стрелок socket.id наносит урон именно targetId (никогда не самому себе)
   socket.on('player_hit', ({ targetId, damage, part } = {}) => {
     const roomId = socket.data.roomId;
-    if (!roomId || !targetId || typeof damage !== 'number' || damage <= 0) return;
+    if (!roomId || !targetId || targetId === socket.id) return;
+    if (typeof damage !== 'number' || damage <= 0) return;
+
     const room = rooms.get(roomId);
     if (!room) return;
+
+    const attacker = room.players.get(socket.id);
     const target = room.players.get(targetId);
+    if (!attacker || !attacker.alive) return;
     if (!target || !target.alive) return;
 
     target.hp = Math.max(0, +(target.hp - damage).toFixed(2));
