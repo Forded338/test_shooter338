@@ -767,7 +767,7 @@ function clearBots() {
   botHitMeshes.length = 0;
 }
 
-// ================= СЕТЕВЫЕ ИГРОКИ (ВИДЯТ ОРУЖИЕ ДРУГ ДРУГА) =================
+// ================= СЕТЕВЫЕ ИГРОКИ =================
 function setRemotePlayerWeapon(rp, weaponId) {
   const wId = weaponId && ITEMS[weaponId] ? weaponId : 'knife';
   if (rp.currentWeaponId === wId && rp.weaponMesh) return;
@@ -876,7 +876,6 @@ function throwGrenade(item, dir) {
   });
 }
 
-// Flashbang: в радиусе 14 м экран полностью белый у всех задетых игроков
 function triggerFlashbang(pos, radius, duration) {
   if (!playerState.alive) return;
   const dist = camera.position.distanceTo(pos);
@@ -944,7 +943,6 @@ function detonateHE(pos, item) {
       if (dist <= item.radius) {
         const randDmg = item.dmgMin + Math.random() * (item.dmgMax - item.dmgMin);
         const falloff = Math.max(0.25, 1 - dist / (item.radius * 1.15));
-        setRemotePlayerAlive(rp, false);
         socket.emit('player_hit', {
           targetId: id,
           damage: +(randDmg * falloff).toFixed(2),
@@ -955,7 +953,7 @@ function detonateHE(pos, item) {
   }
 }
 
-// ================= СТРЕЛЬБА, ПЕРЕЗАРЯДКА И МГНОВЕННАЯ СМЕРТЬ =================
+// ================= СТРЕЛЬБА, ПЕРЕЗАРЯДКА И УРОН =================
 let lastShotTime = 0;
 let isFiring = false;
 let recoilAnim = 0;
@@ -1015,14 +1013,12 @@ function handleHitTarget(userData, weapon) {
   } else if (userData.remotePlayerId && gameMode === 'online' && socket) {
     const rp = remotePlayers.get(userData.remotePlayerId);
     if (!rp || !rp.alive) return;
-    const { dmg, label } = calcPartDamage(weapon, userData.part);
-    setRemotePlayerAlive(rp, false);
+    const { dmg } = calcPartDamage(weapon, userData.part);
     socket.emit('player_hit', {
       targetId: userData.remotePlayerId,
       damage: dmg,
       part: userData.part
     });
-    showHitMessage(`${label} -${dmg} HP`, label.includes('ГОЛОВА') ? '#ff3b3b' : '#ffeb3b');
   }
 }
 
@@ -1275,9 +1271,7 @@ function syncPlayerStateNow() {
       pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z },
       yaw: player.yaw,
       pitch: player.pitch,
-      weaponId: getActiveItem().id,
-      hp: playerState.hp,
-      alive: playerState.alive
+      weaponId: getActiveItem().id
     });
   }
 }
@@ -1439,11 +1433,11 @@ if (socket) {
     if (pData.weaponId) setRemotePlayerWeapon(rp, pData.weaponId);
   });
 
-  socket.on('player_killed_state', ({ id, alive, hp }) => {
+  socket.on('player_health_update', ({ id, alive, hp }) => {
     if (gameMode !== 'online') return;
     const rp = remotePlayers.get(id);
     if (rp) {
-      rp.hp = typeof hp === 'number' ? hp : 0;
+      if (typeof hp === 'number') rp.hp = hp;
       setRemotePlayerAlive(rp, Boolean(alive));
     }
   });
@@ -1470,6 +1464,22 @@ if (socket) {
   socket.on('remote_flashbang', ({ pos, radius, duration }) => {
     if (gameMode !== 'online' || !pos) return;
     triggerFlashbang(new THREE.Vector3(pos.x, pos.y, pos.z), radius || 14.0, duration || 4.0);
+  });
+
+  socket.on('hit_confirmed', ({ damage, part, remainingHp }) => {
+    if (gameMode !== 'online') return;
+    const partLabel = part === 'head' ? 'ГОЛОВА!' : (part === 'legs' ? 'НОГИ' : 'ТЕЛО');
+    showHitMessage(
+      `${partLabel} -${damage} HP (осталось ${Math.max(0, remainingHp)})`,
+      part === 'head' ? '#ff3b3b' : '#ffeb3b'
+    );
+  });
+
+  socket.on('take_damage', ({ damage, part, hp }) => {
+    if (gameMode !== 'online') return;
+    playerState.hp = typeof hp === 'number' ? hp : Math.max(0, +(playerState.hp - damage).toFixed(2));
+    updateHUD();
+    showHitMessage(`Получено -${damage} HP`, '#ff5252');
   });
 
   socket.on('kill_confirmed', ({ reward }) => {
