@@ -498,6 +498,7 @@ updateMenuStats();
 // ================= СОСТОЯНИЕ РЕЖИМА И СЕТИ =================
 let gameMode = null; // null | 'bots' | 'online'
 let currentServerName = '';
+let selfSocketId = null;
 
 const socket = typeof io === 'function' ? io() : null;
 const remotePlayers = new Map(); // id -> { group, weaponMount, currentWeaponId, hp, alive }
@@ -785,7 +786,9 @@ function setRemotePlayerAlive(rp, isAlive) {
 }
 
 function addRemotePlayer(pData) {
+  if (!pData || !pData.id || pData.id === selfSocketId) return;
   if (remotePlayers.has(pData.id)) return;
+
   const model = createHumanoidModel(0x1f618d, 0x2980b9, 0xf1c27d);
   model.group.position.set(pData.pos?.x || 0, 0, pData.pos?.z || 0);
   if (typeof pData.yaw === 'number') model.group.rotation.y = pData.yaw;
@@ -937,7 +940,7 @@ function detonateHE(pos, item) {
     });
   } else if (gameMode === 'online' && socket) {
     remotePlayers.forEach((rp, id) => {
-      if (!rp.alive) return;
+      if (!rp.alive || id === selfSocketId) return;
       const center = rp.group.position.clone().add(new THREE.Vector3(0, 0.9, 0));
       const dist = center.distanceTo(pos);
       if (dist <= item.radius) {
@@ -1006,11 +1009,13 @@ function calcPartDamage(weapon, part) {
 }
 
 function handleHitTarget(userData, weapon) {
-  if (!userData) return;
+  if (!userData || !playerState.alive) return;
+
   if (userData.bot && gameMode === 'bots') {
     const { dmg, label } = calcPartDamage(weapon, userData.part);
     applyBotDamage(userData.bot, dmg, label);
   } else if (userData.remotePlayerId && gameMode === 'online' && socket) {
+    if (userData.remotePlayerId === selfSocketId) return;
     const rp = remotePlayers.get(userData.remotePlayerId);
     if (!rp || !rp.alive) return;
     const { dmg } = calcPartDamage(weapon, userData.part);
@@ -1093,7 +1098,8 @@ function tryShoot() {
   saveProgress();
   updateHUD();
 
-  const muzzlePos = camera.position.clone().addScaledVector(camDir, 0.5);
+  // Спавним пулю чуть впереди камеры, чтобы не задевать ближние объекты
+  const muzzlePos = camera.position.clone().addScaledVector(camDir, 1.1);
   spawnBullet(muzzlePos, camDir, item, true);
 
   if (gameMode === 'online' && socket) {
@@ -1116,12 +1122,22 @@ const player = {
   radius: 0.45
 };
 
+function getSafeSpawnPos() {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const rx = (Math.random() - 0.5) * 60;
+    const rz = (Math.random() - 0.5) * 60;
+    if (!checkCollision(rx, rz)) {
+      return { x: rx, y: 1.7, z: rz };
+    }
+  }
+  return { x: 0, y: 1.7, z: 5 };
+}
+
 function respawnLocalPlayer() {
   playerState.hp = 100;
   playerState.alive = true;
-  const rx = (Math.random() - 0.5) * 60;
-  const rz = (Math.random() - 0.5) * 60;
-  player.pos.set(rx, 1.7, rz);
+  const sp = getSafeSpawnPos();
+  player.pos.set(sp.x, sp.y, sp.z);
   player.velY = 0;
   updateHUD();
   if (gameMode === 'online' && socket) {
@@ -1266,7 +1282,7 @@ const serversModalEl = document.getElementById('servers-modal');
 const createFormEl = document.getElementById('create-server-form');
 
 function syncPlayerStateNow() {
-  if (gameMode === 'online' && socket) {
+  if (gameMode === 'online' && socket && playerState.alive) {
     socket.emit('player_update', {
       pos: { x: player.pos.x, y: player.pos.y, z: player.pos.z },
       yaw: player.yaw,
@@ -1281,7 +1297,8 @@ function enterGameMode(mode, serverTitle = '') {
   currentServerName = serverTitle;
   playerState.hp = 100;
   playerState.alive = true;
-  player.pos.set(0, 1.7, 5);
+  const sp = getSafeSpawnPos();
+  player.pos.set(sp.x, sp.y, sp.z);
   player.velY = 0;
 
   mainMenuEl.style.display = 'none';
@@ -1326,8 +1343,9 @@ document.getElementById('btn-play').onclick = () => {
     alert('Нет подключения к серверу (запусти через server.js)');
     return;
   }
+  const sp = getSafeSpawnPos();
   socket.emit('quick_play', {
-    pos: { x: 0, y: 1.7, z: 5 },
+    pos: sp,
     yaw: player.yaw,
     pitch: player.pitch,
     weaponId: getActiveItem().id
@@ -1352,11 +1370,12 @@ document.getElementById('confirm-create-server').onclick = () => {
   if (!socket) return;
   const name = document.getElementById('srv-name-input').value.trim();
   const maxPlayers = parseInt(document.getElementById('srv-max-input').value, 10) || 20;
+  const sp = getSafeSpawnPos();
   socket.emit('create_and_join_room', {
     name,
     maxPlayers,
     playerInit: {
-      pos: { x: 0, y: 1.7, z: 5 },
+      pos: sp,
       yaw: player.yaw,
       pitch: player.pitch,
       weaponId: getActiveItem().id
@@ -1367,6 +1386,10 @@ document.getElementById('confirm-create-server').onclick = () => {
 document.getElementById('menu-btn-hud').onclick = exitToMainMenu;
 
 if (socket) {
+  socket.on('connect', () => {
+    selfSocketId = socket.id;
+  });
+
   socket.on('rooms_list', list => {
     const container = document.getElementById('servers-list');
     if (!Array.isArray(list) || list.length === 0) {
@@ -1389,10 +1412,11 @@ if (socket) {
       btn.textContent = full ? 'Полон' : 'Войти';
       btn.disabled = full;
       btn.onclick = () => {
+        const sp = getSafeSpawnPos();
         socket.emit('join_room', {
           roomId: srv.id,
           playerInit: {
-            pos: { x: 0, y: 1.7, z: 5 },
+            pos: sp,
             yaw: player.yaw,
             pitch: player.pitch,
             weaponId: getActiveItem().id
@@ -1408,18 +1432,21 @@ if (socket) {
     alert(msg);
   });
 
-  socket.on('joined_room', ({ room, players }) => {
+  socket.on('joined_room', ({ room, selfId, players }) => {
+    if (selfId) selfSocketId = selfId;
     clearRemotePlayers();
     (players || []).forEach(addRemotePlayer);
     enterGameMode('online', room.name);
   });
 
   socket.on('player_joined', pData => {
-    if (gameMode === 'online') addRemotePlayer(pData);
+    if (gameMode === 'online' && pData.id !== selfSocketId) {
+      addRemotePlayer(pData);
+    }
   });
 
   socket.on('player_moved', pData => {
-    if (gameMode !== 'online') return;
+    if (gameMode !== 'online' || !pData || pData.id === selfSocketId) return;
     let rp = remotePlayers.get(pData.id);
     if (!rp) {
       addRemotePlayer(pData);
@@ -1434,7 +1461,7 @@ if (socket) {
   });
 
   socket.on('player_health_update', ({ id, alive, hp }) => {
-    if (gameMode !== 'online') return;
+    if (gameMode !== 'online' || id === selfSocketId) return;
     const rp = remotePlayers.get(id);
     if (rp) {
       if (typeof hp === 'number') rp.hp = hp;
@@ -1446,8 +1473,8 @@ if (socket) {
     removeRemotePlayer(id);
   });
 
-  socket.on('remote_shot', ({ origin, dir, speed, range }) => {
-    if (gameMode !== 'online' || !origin || !dir || !speed) return;
+  socket.on('remote_shot', ({ shooterId, origin, dir, speed, range }) => {
+    if (gameMode !== 'online' || shooterId === selfSocketId || !origin || !dir || !speed) return;
     spawnBullet(
       new THREE.Vector3(origin.x, origin.y, origin.z),
       new THREE.Vector3(dir.x, dir.y, dir.z),
@@ -1475,11 +1502,11 @@ if (socket) {
     );
   });
 
-  socket.on('take_damage', ({ damage, part, hp }) => {
-    if (gameMode !== 'online') return;
+  socket.on('take_damage', ({ damage, hp }) => {
+    if (gameMode !== 'online' || !playerState.alive) return;
     playerState.hp = typeof hp === 'number' ? hp : Math.max(0, +(playerState.hp - damage).toFixed(2));
     updateHUD();
-    showHitMessage(`Получено -${damage} HP`, '#ff5252');
+    showHitMessage(`Враг попал: -${damage} HP`, '#ff5252');
   });
 
   socket.on('kill_confirmed', ({ reward }) => {
@@ -1785,7 +1812,7 @@ function animate() {
     camera.rotation.y = player.yaw;
     camera.rotation.x = player.pitch;
 
-    if (gameMode === 'online' && socket && now - lastNetSync > 50) {
+    if (gameMode === 'online' && socket && playerState.alive && now - lastNetSync > 50) {
       lastNetSync = now;
       syncPlayerStateNow();
     }
@@ -1803,13 +1830,16 @@ function animate() {
     const wallHits = raycaster.intersectObjects(obstacles.map(o => o.mesh), false);
     const wallDist = wallHits.length > 0 ? wallHits[0].distance : Infinity;
 
-    if (b.isLocal && gameMode) {
+    if (b.isLocal && gameMode && playerState.alive) {
       raycaster.set(b.pos, b.dir);
       raycaster.far = Math.min(stepDist, wallDist);
       const targetHits = raycaster.intersectObjects(activeTargetMeshes(), false);
       if (targetHits.length > 0) {
-        handleHitTarget(targetHits[0].object.userData, b.weapon);
-        hitSomething = true;
+        const hitData = targetHits[0].object.userData;
+        if (hitData && hitData.remotePlayerId !== selfSocketId) {
+          handleHitTarget(hitData, b.weapon);
+          hitSomething = true;
+        }
       }
     }
 
