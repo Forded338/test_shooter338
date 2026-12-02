@@ -162,6 +162,21 @@ io.on('connection', socket => {
     leaveCurrentRoom(socket);
   });
 
+  socket.on('chat_message', rawText => {
+    const roomId = socket.data.roomId;
+    if (!roomId) return;
+    const text = String(rawText || '').trim().slice(0, 180);
+    if (!text) return;
+
+    io.to(roomId).emit('chat_message', {
+      id: 'msg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+      senderId: socket.id,
+      senderShort: 'Игрок_' + socket.id.slice(-4),
+      text,
+      createdAt: Date.now()
+    });
+  });
+
   socket.on('player_update', data => {
     const roomId = socket.data.roomId;
     if (!roomId) return;
@@ -213,7 +228,16 @@ io.on('connection', socket => {
     });
   });
 
-  // Стрелок socket.id наносит урон именно targetId (никогда не самому себе)
+  socket.on('spawn_molotov', fireData => {
+    const roomId = socket.data.roomId;
+    if (!roomId || !fireData || !fireData.pos) return;
+    io.to(roomId).emit('remote_molotov', {
+      pos: fireData.pos,
+      radius: fireData.radius || 7.0,
+      duration: fireData.duration || 12.5
+    });
+  });
+
   socket.on('player_hit', ({ targetId, damage, part } = {}) => {
     const roomId = socket.data.roomId;
     if (!roomId || !targetId || targetId === socket.id) return;
