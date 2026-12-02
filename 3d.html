@@ -15,6 +15,20 @@
     pointer-events: none; z-index: 25;
   }
 
+  /* Снайперский оверлей для AWP */
+  #scope-overlay {
+    display: none; position: fixed; inset: 0; pointer-events: none; z-index: 12;
+    background: radial-gradient(circle, transparent 26%, rgba(0, 0, 0, 0.82) 72%);
+  }
+  #scope-overlay::before {
+    content: ''; position: absolute; top: 50%; left: 0; right: 0; height: 1px;
+    background: rgba(0, 255, 102, 0.45);
+  }
+  #scope-overlay::after {
+    content: ''; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px;
+    background: rgba(0, 255, 102, 0.45);
+  }
+
   /* Главное меню */
   #main-menu {
     position: fixed; inset: 0; z-index: 40;
@@ -105,7 +119,34 @@
   }
   .hud-btn:active { transform: translateY(2px); }
   #reload-btn { background: #2980b9; box-shadow: 0 3px 0 #1b557a; }
+  #zoom-btn { display: none; background: #8e44ad; box-shadow: 0 3px 0 #5b2c6f; }
   #menu-btn-hud { background: #555; box-shadow: 0 3px 0 #333; }
+
+  /* Чат на сервере */
+  #chat-box {
+    display: none; position: absolute; top: 92px; left: 10px;
+    width: 270px; max-width: 72vw; pointer-events: auto; z-index: 15;
+  }
+  #chat-messages {
+    max-height: 120px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+    margin-bottom: 5px; pointer-events: none;
+  }
+  .chat-msg {
+    background: rgba(0, 0, 0, 0.68); border-left: 3px solid #3498db;
+    padding: 4px 7px; border-radius: 5px; font-size: 12px; line-height: 1.3;
+    word-break: break-word;
+  }
+  .chat-msg b { color: #7ec8ff; }
+  #chat-form { display: flex; gap: 4px; }
+  #chat-input {
+    flex: 1; min-width: 0; padding: 6px 8px; border-radius: 6px;
+    border: 1px solid #555; background: rgba(15, 18, 24, 0.85); color: #fff;
+    font-size: 12px; user-select: text; -webkit-user-select: text;
+  }
+  #chat-send {
+    background: #2ecc71; color: #fff; border: none; border-radius: 6px;
+    padding: 6px 10px; font-size: 12px; font-weight: bold; cursor: pointer;
+  }
 
   /* Инвентарь 6 слотов */
   #inventory {
@@ -195,6 +236,7 @@
 
 <canvas id="game-canvas"></canvas>
 <div id="flash-overlay"></div>
+<div id="scope-overlay"></div>
 
 <!-- Главное меню -->
 <div id="main-menu">
@@ -241,9 +283,19 @@
     <div class="stat-box">HP: <span id="hp-val">100</span> | $<span id="money-val">800</span></div>
     <div class="stat-box">Патроны: <span id="ammo-val">—</span></div>
     <div class="stat-box">Фраги: <span id="kills-val">0</span></div>
+    <button class="hud-btn" id="zoom-btn">Зум</button>
     <button class="hud-btn" id="reload-btn">ПЕРЕЗАРЯДКА</button>
     <button class="hud-btn" id="shop-btn">МАГАЗИН</button>
     <button class="hud-btn" id="menu-btn-hud">МЕНЮ</button>
+  </div>
+
+  <!-- Чат на сервере (удаление сообщений через 3 минуты) -->
+  <div id="chat-box">
+    <div id="chat-messages"></div>
+    <form id="chat-form">
+      <input type="text" id="chat-input" placeholder="Написать в чат..." maxlength="180" autocomplete="off">
+      <button type="submit" id="chat-send">➤</button>
+    </form>
   </div>
 
   <div id="look-zone"></div>
@@ -421,6 +473,16 @@ const ITEMS = {
     massKg: 0.44,
     radius: 14.0,
     duration: 4.0
+  },
+  molotov: {
+    id: 'molotov',
+    type: 'grenade',
+    name: 'Molotov',
+    price: 411,
+    massKg: 0.52,
+    dmgPerSec: 16.5,
+    duration: 12.5,
+    radius: 7.0
   }
 };
 
@@ -513,9 +575,10 @@ renderer.shadowMap.enabled = true;
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x87ceeb);
-scene.fog = new THREE.Fog(0x87ceeb, 45, 200);
+scene.fog = new THREE.Fog(0x87ceeb, 45, 220);
 
-const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 350);
+const BASE_FOV = 75;
+const camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.1, 350);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 
@@ -530,6 +593,54 @@ dirLight.shadow.camera.right = 60;
 dirLight.shadow.camera.top = 60;
 dirLight.shadow.camera.bottom = -60;
 scene.add(dirLight);
+
+// ================= ЗУМ AWP (0 -> ×2 -> ×4 -> 0) =================
+// zoomStage: 0 = без зума, 1 = Зум ×2, 2 = Зум ×4
+let zoomStage = 0;
+const zoomBtn = document.getElementById('zoom-btn');
+const scopeOverlay = document.getElementById('scope-overlay');
+
+function applyZoomState() {
+  const activeItem = getActiveItem();
+  if (activeItem.id !== 'awp' || !playerState.alive) {
+    zoomStage = 0;
+  }
+
+  if (activeItem.id === 'awp') {
+    zoomBtn.style.display = 'inline-block';
+  } else {
+    zoomBtn.style.display = 'none';
+  }
+
+  if (zoomStage === 0) {
+    camera.fov = BASE_FOV;
+    zoomBtn.textContent = 'Зум';
+    scopeOverlay.style.display = 'none';
+    if (typeof weaponHolder !== 'undefined') weaponHolder.visible = true;
+  } else if (zoomStage === 1) {
+    camera.fov = BASE_FOV / 2; // ×2
+    zoomBtn.textContent = 'Зум ×2';
+    scopeOverlay.style.display = 'block';
+    if (typeof weaponHolder !== 'undefined') weaponHolder.visible = false;
+  } else if (zoomStage === 2) {
+    camera.fov = BASE_FOV / 4; // ×4
+    zoomBtn.textContent = 'Зум ×4';
+    scopeOverlay.style.display = 'block';
+    if (typeof weaponHolder !== 'undefined') weaponHolder.visible = false;
+  }
+
+  camera.updateProjectionMatrix();
+}
+
+function cycleAwpZoom() {
+  if (getActiveItem().id !== 'awp' || !playerState.alive) return;
+  if (zoomStage === 0) zoomStage = 1;       // было "Зум" -> стало "Зум ×2"
+  else if (zoomStage === 1) zoomStage = 2;  // было "Зум ×2" -> стало "Зум ×4"
+  else zoomStage = 0;                     // было "Зум ×4" -> стало "Зум"
+  applyZoomState();
+}
+
+zoomBtn.onclick = cycleAwpZoom;
 
 // ================= КАРТА И ПРЕПЯТСТВИЯ =================
 const obstacles = [];
@@ -684,7 +795,8 @@ const modelFactories = {
   m249: createM249Model,
   he_grenade: () => createGrenadeModel(0x3b6e2c),
   smoke_grenade: () => createGrenadeModel(0x5c6670),
-  flashbang: () => createGrenadeModel(0xd9dee3)
+  flashbang: () => createGrenadeModel(0xd9dee3),
+  molotov: () => createGrenadeModel(0xd35400)
 };
 
 function buildItemModel(itemId) {
@@ -785,12 +897,18 @@ function setRemotePlayerAlive(rp, isAlive) {
   rp.group.visible = rp.alive;
 }
 
+function applyRemotePlayerPos(rp, pos) {
+  if (!pos) return;
+  const footY = Math.max(0, (pos.y ?? 1.7) - 1.7);
+  rp.group.position.set(pos.x || 0, footY, pos.z || 0);
+}
+
 function addRemotePlayer(pData) {
   if (!pData || !pData.id || pData.id === selfSocketId) return;
   if (remotePlayers.has(pData.id)) return;
 
   const model = createHumanoidModel(0x1f618d, 0x2980b9, 0xf1c27d);
-  model.group.position.set(pData.pos?.x || 0, 0, pData.pos?.z || 0);
+  applyRemotePlayerPos({ group: model.group }, pData.pos);
   if (typeof pData.yaw === 'number') model.group.rotation.y = pData.yaw;
   scene.add(model.group);
 
@@ -831,7 +949,7 @@ function clearRemotePlayers() {
   Array.from(remotePlayers.keys()).forEach(removeRemotePlayer);
 }
 
-// ================= ПУЛИ И ГРАНАТЫ =================
+// ================= ПУЛИ, ГРАНАТЫ И MOLOTOV =================
 const bullets = [];
 const bulletGeo = new THREE.SphereGeometry(0.06, 6, 6);
 const bulletMat = new THREE.MeshBasicMaterial({ color: 0xffee55 });
@@ -854,11 +972,17 @@ function spawnBullet(origin, dir, weapon, isLocal = true) {
 
 const activeGrenades = [];
 const smokeClouds = [];
+const fireZones = []; // { group, pos, radius, expiresAt, nextTickAt, dmgPerTick, isLocalOwner }
 const flashOverlay = document.getElementById('flash-overlay');
 let flashHideTimer = null;
 
 function throwGrenade(item, dir) {
-  const colorMap = { he_grenade: 0x3b6e2c, smoke_grenade: 0x5c6670, flashbang: 0xd9dee3 };
+  const colorMap = {
+    he_grenade: 0x3b6e2c,
+    smoke_grenade: 0x5c6670,
+    flashbang: 0xd9dee3,
+    molotov: 0xd35400
+  };
   const mesh = new THREE.Mesh(
     new THREE.SphereGeometry(0.14, 10, 10),
     new THREE.MeshStandardMaterial({ color: colorMap[item.id] || 0x333333 })
@@ -916,6 +1040,79 @@ function spawnSmokeCloud(pos, radius, duration) {
   });
   scene.add(group);
   smokeClouds.push({ group, expiresAt: performance.now() + duration * 1000 });
+}
+
+function spawnMolotovZone(pos, radius = 7.0, duration = 12.5, dmgPerSec = 16.5, isLocalOwner = true) {
+  const group = new THREE.Group();
+  group.position.set(pos.x, 0.08, pos.z);
+
+  const puddle = new THREE.Mesh(
+    new THREE.CircleGeometry(radius, 24),
+    new THREE.MeshBasicMaterial({ color: 0xff3d00, transparent: true, opacity: 0.35, side: THREE.DoubleSide })
+  );
+  puddle.rotation.x = -Math.PI / 2;
+  group.add(puddle);
+
+  const flameMat = new THREE.MeshBasicMaterial({ color: 0xff9100, transparent: true, opacity: 0.72 });
+  const flameCoords = [
+    [0, 0.45, 0, 0.7],
+    [-2.2, 0.38, 1.5, 0.55],
+    [2.3, 0.4, -1.4, 0.58],
+    [1.8, 0.35, 2.0, 0.5],
+    [-2.0, 0.42, -2.1, 0.52],
+    [0, 0.36, -2.8, 0.48],
+    [0, 0.36, 2.8, 0.48]
+  ];
+  flameCoords.forEach(([fx, fy, fz, r]) => {
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(r, 1.1, 8), flameMat);
+    cone.position.set(fx, fy, fz);
+    group.add(cone);
+  });
+
+  scene.add(group);
+  const now = performance.now();
+  const tickIntervalMs = 500;
+  const dmgPerTick = +(dmgPerSec * (tickIntervalMs / 1000)).toFixed(2);
+
+  fireZones.push({
+    group,
+    pos: new THREE.Vector3(pos.x, 0, pos.z),
+    radius,
+    expiresAt: now + duration * 1000,
+    nextTickAt: now + tickIntervalMs,
+    tickIntervalMs,
+    dmgPerTick,
+    isLocalOwner
+  });
+}
+
+function applyMolotovTick(zone, now) {
+  zone.nextTickAt = now + zone.tickIntervalMs;
+  if (!zone.isLocalOwner) return;
+
+  if (gameMode === 'bots') {
+    bots.forEach(bot => {
+      if (!bot.alive) return;
+      const dx = bot.group.position.x - zone.pos.x;
+      const dz = bot.group.position.z - zone.pos.z;
+      if (Math.hypot(dx, dz) <= zone.radius) {
+        applyBotDamage(bot, zone.dmgPerTick, 'MOLOTOV');
+      }
+    });
+  } else if (gameMode === 'online' && socket) {
+    remotePlayers.forEach((rp, id) => {
+      if (!rp.alive || id === selfSocketId) return;
+      const dx = rp.group.position.x - zone.pos.x;
+      const dz = rp.group.position.z - zone.pos.z;
+      if (Math.hypot(dx, dz) <= zone.radius) {
+        socket.emit('player_hit', {
+          targetId: id,
+          damage: zone.dmgPerTick,
+          part: 'body'
+        });
+      }
+    });
+  }
 }
 
 function detonateHE(pos, item) {
@@ -1098,7 +1295,6 @@ function tryShoot() {
   saveProgress();
   updateHUD();
 
-  // Спавним пулю чуть впереди камеры, чтобы не задевать ближние объекты
   const muzzlePos = camera.position.clone().addScaledVector(camDir, 1.1);
   spawnBullet(muzzlePos, camDir, item, true);
 
@@ -1155,6 +1351,54 @@ function checkCollision(x, z) {
   }
   return false;
 }
+
+// ================= ЧАТ НА СЕРВЕРЕ (УДАЛЕНИЕ ЧЕРЕЗ 3 МИНУТЫ) =================
+const CHAT_TTL_MS = 3 * 60 * 1000; // 180 000 мс = 3 минуты
+const chatBox = document.getElementById('chat-box');
+const chatMessagesEl = document.getElementById('chat-messages');
+const chatForm = document.getElementById('chat-form');
+const chatInput = document.getElementById('chat-input');
+
+function appendChatMessage(msg) {
+  const row = document.createElement('div');
+  row.className = 'chat-msg';
+  const senderLabel = msg.senderId === selfSocketId ? 'Вы' : (msg.senderShort || 'Игрок');
+  row.innerHTML = `<b>${escapeHtml(senderLabel)}:</b> ${escapeHtml(msg.text)}`;
+  chatMessagesEl.appendChild(row);
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+
+  const age = Math.max(0, (msg.createdAt || Date.now()) + CHAT_TTL_MS - Date.now());
+  setTimeout(() => {
+    if (row.parentNode) row.parentNode.removeChild(row);
+  }, age);
+}
+
+function clearChatMessages() {
+  chatMessagesEl.innerHTML = '';
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&')
+    .replace(/</g, '<')
+    .replace(/>/g, '>')
+    .replace(/"/g, '"');
+}
+
+chatForm.addEventListener('submit', e => {
+  e.preventDefault();
+  if (gameMode !== 'online' || !socket) return;
+  const txt = chatInput.value.trim();
+  if (!txt) return;
+  socket.emit('chat_message', txt);
+  chatInput.value = '';
+});
+
+chatInput.addEventListener('touchstart', e => e.stopPropagation(), { passive: true });
+chatInput.addEventListener('keydown', e => {
+  e.stopPropagation();
+  if (e.key === 'Escape') chatInput.blur();
+});
 
 // ================= МОБИЛЬНОЕ И ПК УПРАВЛЕНИЕ =================
 let moveInput = { x: 0, y: 0 };
@@ -1241,15 +1485,25 @@ window.addEventListener('mouseup', () => { isFiring = false; });
 
 document.getElementById('jump-btn').addEventListener('touchstart', e => {
   e.preventDefault();
-  if (player.onGround && playerState.alive) { player.velY = 6.5; player.onGround = false; }
+  if (player.onGround && playerState.alive) {
+    player.velY = 6.5;
+    player.onGround = false;
+    syncPlayerStateNow();
+  }
 }, { passive: false });
 
 const keys = {};
 window.addEventListener('keydown', e => {
+  if (document.activeElement === chatInput) return;
   keys[e.code] = true;
   if (!gameMode || !playerState.alive) return;
-  if (e.code === 'Space' && player.onGround) { player.velY = 6.5; player.onGround = false; }
+  if (e.code === 'Space' && player.onGround) {
+    player.velY = 6.5;
+    player.onGround = false;
+    syncPlayerStateNow();
+  }
   if (e.code === 'KeyR') reloadActiveWeapon();
+  if (e.code === 'KeyZ') cycleAwpZoom();
   if (e.code.startsWith('Digit')) {
     const idx = parseInt(e.code.replace('Digit', ''), 10) - 1;
     if (idx >= 0 && idx < playerState.inventory.length) selectSlot(idx);
@@ -1269,11 +1523,16 @@ window.addEventListener('mousemove', e => {
   }
 });
 canvas.addEventListener('mousedown', e => {
-  if (gameMode && document.pointerLockElement === canvas && e.button === 0) {
-    isFiring = true;
-    tryShoot();
+  if (gameMode && document.pointerLockElement === canvas) {
+    if (e.button === 0) {
+      isFiring = true;
+      tryShoot();
+    } else if (e.button === 2) {
+      cycleAwpZoom();
+    }
   }
 });
+canvas.addEventListener('contextmenu', e => e.preventDefault());
 
 // ================= МЕНЮ, СЕРВЕРЫ, ИНВЕНТАРЬ И МАГАЗИН =================
 const mainMenuEl = document.getElementById('main-menu');
@@ -1297,6 +1556,7 @@ function enterGameMode(mode, serverTitle = '') {
   currentServerName = serverTitle;
   playerState.hp = 100;
   playerState.alive = true;
+  zoomStage = 0;
   const sp = getSafeSpawnPos();
   player.pos.set(sp.x, sp.y, sp.z);
   player.velY = 0;
@@ -1304,6 +1564,8 @@ function enterGameMode(mode, serverTitle = '') {
   mainMenuEl.style.display = 'none';
   serversModalEl.style.display = 'none';
   hudEl.style.display = 'block';
+  chatBox.style.display = mode === 'online' ? 'block' : 'none';
+  clearChatMessages();
 
   document.getElementById('mode-label').textContent =
     mode === 'bots' ? 'Фарм ботов' : `Онлайн: ${serverTitle}`;
@@ -1324,11 +1586,15 @@ function exitToMainMenu() {
     document.exitPointerLock();
   }
   isFiring = false;
+  zoomStage = 0;
+  applyZoomState();
   if (gameMode === 'online' && socket) {
     socket.emit('leave_room');
   }
   clearBots();
   clearRemotePlayers();
+  clearChatMessages();
+  chatBox.style.display = 'none';
   gameMode = null;
   currentServerName = '';
   hudEl.style.display = 'none';
@@ -1390,6 +1656,12 @@ if (socket) {
     selfSocketId = socket.id;
   });
 
+  socket.on('chat_message', msg => {
+    if (gameMode === 'online' && msg && msg.text) {
+      appendChatMessage(msg);
+    }
+  });
+
   socket.on('rooms_list', list => {
     const container = document.getElementById('servers-list');
     if (!Array.isArray(list) || list.length === 0) {
@@ -1403,7 +1675,7 @@ if (socket) {
       const full = srv.playersCount >= srv.maxPlayers;
       row.innerHTML = `
         <div>
-          <b>${srv.name}</b><br>
+          <b>${escapeHtml(srv.name)}</b><br>
           <span style="font-size:12px;color:#ccc;">Игроков: ${srv.playersCount} / ${srv.maxPlayers}</span>
         </div>
       `;
@@ -1453,7 +1725,7 @@ if (socket) {
       rp = remotePlayers.get(pData.id);
     }
     if (!rp) return;
-    if (pData.pos) rp.group.position.set(pData.pos.x, 0, pData.pos.z);
+    if (pData.pos) applyRemotePlayerPos(rp, pData.pos);
     if (typeof pData.yaw === 'number') rp.group.rotation.y = pData.yaw;
     if (typeof pData.hp === 'number') rp.hp = pData.hp;
     if (typeof pData.alive === 'boolean') setRemotePlayerAlive(rp, pData.alive);
@@ -1493,6 +1765,17 @@ if (socket) {
     triggerFlashbang(new THREE.Vector3(pos.x, pos.y, pos.z), radius || 14.0, duration || 4.0);
   });
 
+  socket.on('remote_molotov', ({ pos, radius, duration }) => {
+    if (gameMode !== 'online' || !pos) return;
+    spawnMolotovZone(
+      new THREE.Vector3(pos.x, pos.y, pos.z),
+      radius || 7.0,
+      duration || 12.5,
+      16.5,
+      false
+    );
+  });
+
   socket.on('hit_confirmed', ({ damage, part, remainingHp }) => {
     if (gameMode !== 'online') return;
     const partLabel = part === 'head' ? 'ГОЛОВА!' : (part === 'legs' ? 'НОГИ' : 'ТЕЛО');
@@ -1523,6 +1806,8 @@ if (socket) {
     playerState.alive = false;
     playerState.hp = 0;
     isFiring = false;
+    zoomStage = 0;
+    applyZoomState();
     updateHUD();
     showHitMessage('Вас убили! Возрождение через 3 сек...', '#ff4d4d');
     setTimeout(() => {
@@ -1537,6 +1822,7 @@ let activeShopTab = 'weapons';
 function selectSlot(index) {
   if (index < 0 || index >= playerState.inventory.length) return;
   playerState.activeSlot = index;
+  zoomStage = 0;
   saveProgress();
   updateHUD();
   syncPlayerStateNow();
@@ -1581,6 +1867,7 @@ function updateHUD() {
   }
 
   equipItemModel(activeItem.id);
+  applyZoomState();
 }
 
 const shopModal = document.getElementById('shop-modal');
@@ -1658,6 +1945,8 @@ function renderShop() {
         specText = `Радиус дыма: <b>${g.radius} м</b> | Длительность: <b>${g.duration} сек</b> | Одноразовая`;
       } else if (g.id === 'flashbang') {
         specText = `Ослепляющая граната | Радиус: <b>${g.radius} м</b> | Одноразовая`;
+      } else if (g.id === 'molotov') {
+        specText = `Урон: <b>${g.dmgPerSec}/сек</b> | Горит: <b>${g.duration} сек</b> | Радиус: <b>${g.radius} м</b> | Одноразовая`;
       }
 
       const card = document.createElement('div');
@@ -1812,7 +2101,7 @@ function animate() {
     camera.rotation.y = player.yaw;
     camera.rotation.x = player.pitch;
 
-    if (gameMode === 'online' && socket && playerState.alive && now - lastNetSync > 50) {
+    if (gameMode === 'online' && socket && playerState.alive && now - lastNetSync > 40) {
       lastNetSync = now;
       syncPlayerStateNow();
     }
@@ -1895,8 +2184,29 @@ function animate() {
             duration: g.item.duration
           });
         }
+      } else if (g.item.id === 'molotov') {
+        spawnMolotovZone(g.pos, g.item.radius, g.item.duration, g.item.dmgPerSec, true);
+        if (gameMode === 'online' && socket) {
+          socket.emit('spawn_molotov', {
+            pos: { x: g.pos.x, y: g.pos.y, z: g.pos.z },
+            radius: g.item.radius,
+            duration: g.item.duration
+          });
+        }
       }
       activeGrenades.splice(i, 1);
+    }
+  }
+
+  // Симуляция зон огня Molotov
+  for (let i = fireZones.length - 1; i >= 0; i--) {
+    const fz = fireZones[i];
+    if (now >= fz.nextTickAt) {
+      applyMolotovTick(fz, now);
+    }
+    if (now >= fz.expiresAt) {
+      scene.remove(fz.group);
+      fireZones.splice(i, 1);
     }
   }
 
