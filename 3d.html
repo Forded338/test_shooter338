@@ -581,7 +581,7 @@ scene.background = new THREE.Color(0x87ceeb);
 scene.fog = new THREE.Fog(0x87ceeb, 45, 220);
 
 const BASE_FOV = 75;
-const camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.1, 350);
+const camera = new THREE.PerspectiveCamera(BASE_FOV, window.innerWidth / window.innerHeight, 0.05, 350);
 camera.rotation.order = 'YXZ';
 scene.add(camera);
 
@@ -689,11 +689,17 @@ addBoxObstacle(28, 0, 40, 9, 4, 3, 0x78909c);
 
 // ================= 3D МОДЕЛИ ОРУЖИЯ, ГРАНАТ И v_m249.glb =================
 const DEFAULT_WEAPON_POS = { x: 0.28, y: -0.26, z: -0.45 };
-const M249_GLB_POS = { x: 0.0, y: -0.18, z: -0.25 };
+// Подстройка положения, масштаба и поворота v_m249.glb в руке от первого лица
+const M249_GLB_POS = { x: 0.22, y: -0.24, z: -0.32 };
+const M249_GLB_SCALE = 0.015;
+const M249_GLB_ROT = { x: 0, y: Math.PI, z: 0 };
 
 const weaponHolder = new THREE.Group();
 weaponHolder.position.set(DEFAULT_WEAPON_POS.x, DEFAULT_WEAPON_POS.y, DEFAULT_WEAPON_POS.z);
 camera.add(weaponHolder);
+
+const glbSubHolder = new THREE.Group();
+weaponHolder.add(glbSubHolder);
 
 let activeViewMixer = null;
 let activeViewActions = {};
@@ -707,6 +713,12 @@ function stopViewAnimations() {
   activeViewMixer = null;
   activeViewActions = {};
   activeViewIsGlb = false;
+  glbSubHolder.position.set(0, 0, 0);
+  glbSubHolder.rotation.set(0, 0, 0);
+  glbSubHolder.scale.set(1, 1, 1);
+  while (glbSubHolder.children.length > 0) {
+    glbSubHolder.remove(glbSubHolder.children[0]);
+  }
 }
 
 function findClipByKeywords(clips, keywords) {
@@ -821,7 +833,6 @@ function loadM249Gltf() {
   return m249LoadingPromise;
 }
 
-// Предзагружаем v_m249.glb в фоне
 loadM249Gltf();
 
 function createKnifeModel() {
@@ -942,10 +953,10 @@ let equipToken = 0;
 function equipItemModel(itemId) {
   const token = ++equipToken;
   stopViewAnimations();
-  if (currentWeaponMesh) {
+  if (currentWeaponMesh && currentWeaponMesh.parent !== glbSubHolder) {
     weaponHolder.remove(currentWeaponMesh);
-    currentWeaponMesh = null;
   }
+  currentWeaponMesh = null;
 
   if (itemId === 'm249') {
     weaponHolder.position.set(M249_GLB_POS.x, M249_GLB_POS.y, M249_GLB_POS.z);
@@ -953,14 +964,17 @@ function equipItemModel(itemId) {
 
     loadM249Gltf().then(gltf => {
       if (token !== equipToken || getActiveItem().id !== 'm249') return;
-      if (gltf) {
-        const cloned = gltf.scene.clone(true);
-        weaponHolder.add(cloned);
-        currentWeaponMesh = cloned;
+      if (gltf && gltf.scene) {
+        const root = gltf.scene;
+        root.position.set(0, 0, 0);
+        root.rotation.set(M249_GLB_ROT.x, M249_GLB_ROT.y, M249_GLB_ROT.z);
+        root.scale.setScalar(M249_GLB_SCALE);
+        glbSubHolder.add(root);
+        currentWeaponMesh = root;
 
         const clips = gltf.animations || [];
         if (clips.length > 0) {
-          activeViewMixer = new THREE.AnimationMixer(cloned);
+          activeViewMixer = new THREE.AnimationMixer(root);
           activeViewIsGlb = true;
           activeViewActions = {
             idleClip: findClipByKeywords(clips, ['idle']),
@@ -1565,10 +1579,10 @@ function clearChatMessages() {
 
 function escapeHtml(str) {
   return String(str)
-    .replace(/&/g, '&')
-    .replace(/</g, '<')
-    .replace(/>/g, '>')
-    .replace(/"/g, '"');
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 chatForm.addEventListener('submit', e => {
