@@ -120,6 +120,7 @@
   .hud-btn:active { transform: translateY(2px); }
   #reload-btn { background: #2980b9; box-shadow: 0 3px 0 #1b557a; }
   #zoom-btn { display: none; background: #8e44ad; box-shadow: 0 3px 0 #5b2c6f; }
+  #inspect-btn { display: none; background: #16a085; box-shadow: 0 3px 0 #0e6655; }
   #menu-btn-hud { background: #555; box-shadow: 0 3px 0 #333; }
 
   /* Чат на сервере */
@@ -284,6 +285,7 @@
     <div class="stat-box">Патроны: <span id="ammo-val">—</span></div>
     <div class="stat-box">Фраги: <span id="kills-val">0</span></div>
     <button class="hud-btn" id="zoom-btn">Зум</button>
+    <button class="hud-btn" id="inspect-btn">Inspect</button>
     <button class="hud-btn" id="reload-btn">ПЕРЕЗАРЯДКА</button>
     <button class="hud-btn" id="shop-btn">МАГАЗИН</button>
     <button class="hud-btn" id="menu-btn-hud">МЕНЮ</button>
@@ -329,6 +331,7 @@
 
 <script src="/socket.io/socket.io.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
 <script>
 // ================= БАЗА ДАННЫХ ОРУЖИЯ И ГРАНАТ =================
 const ITEMS = {
@@ -595,10 +598,10 @@ dirLight.shadow.camera.bottom = -60;
 scene.add(dirLight);
 
 // ================= ЗУМ AWP (0 -> ×2 -> ×4 -> 0) =================
-// zoomStage: 0 = без зума, 1 = Зум ×2, 2 = Зум ×4
 let zoomStage = 0;
 const zoomBtn = document.getElementById('zoom-btn');
 const scopeOverlay = document.getElementById('scope-overlay');
+const inspectBtn = document.getElementById('inspect-btn');
 
 function applyZoomState() {
   const activeItem = getActiveItem();
@@ -606,11 +609,8 @@ function applyZoomState() {
     zoomStage = 0;
   }
 
-  if (activeItem.id === 'awp') {
-    zoomBtn.style.display = 'inline-block';
-  } else {
-    zoomBtn.style.display = 'none';
-  }
+  zoomBtn.style.display = activeItem.id === 'awp' ? 'inline-block' : 'none';
+  inspectBtn.style.display = activeItem.id === 'm249' ? 'inline-block' : 'none';
 
   if (zoomStage === 0) {
     camera.fov = BASE_FOV;
@@ -618,12 +618,12 @@ function applyZoomState() {
     scopeOverlay.style.display = 'none';
     if (typeof weaponHolder !== 'undefined') weaponHolder.visible = true;
   } else if (zoomStage === 1) {
-    camera.fov = BASE_FOV / 2; // ×2
+    camera.fov = BASE_FOV / 2;
     zoomBtn.textContent = 'Зум ×2';
     scopeOverlay.style.display = 'block';
     if (typeof weaponHolder !== 'undefined') weaponHolder.visible = false;
   } else if (zoomStage === 2) {
-    camera.fov = BASE_FOV / 4; // ×4
+    camera.fov = BASE_FOV / 4;
     zoomBtn.textContent = 'Зум ×4';
     scopeOverlay.style.display = 'block';
     if (typeof weaponHolder !== 'undefined') weaponHolder.visible = false;
@@ -634,9 +634,9 @@ function applyZoomState() {
 
 function cycleAwpZoom() {
   if (getActiveItem().id !== 'awp' || !playerState.alive) return;
-  if (zoomStage === 0) zoomStage = 1;       // было "Зум" -> стало "Зум ×2"
-  else if (zoomStage === 1) zoomStage = 2;  // было "Зум ×2" -> стало "Зум ×4"
-  else zoomStage = 0;                     // было "Зум ×4" -> стало "Зум"
+  if (zoomStage === 0) zoomStage = 1;
+  else if (zoomStage === 1) zoomStage = 2;
+  else zoomStage = 0;
   applyZoomState();
 }
 
@@ -687,10 +687,142 @@ addBoxObstacle(32, 0, -30, 6, 3, 3, 0xa1887f);
 addBoxObstacle(-10, 0, -40, 14, 3.5, 2, 0x6d4c41);
 addBoxObstacle(28, 0, 40, 9, 4, 3, 0x78909c);
 
-// ================= 3D МОДЕЛИ ОРУЖИЯ И ГРАНАТ =================
+// ================= 3D МОДЕЛИ ОРУЖИЯ, ГРАНАТ И v_m249.glb =================
+const DEFAULT_WEAPON_POS = { x: 0.28, y: -0.26, z: -0.45 };
+const M249_GLB_POS = { x: 0.0, y: -0.18, z: -0.25 };
+
 const weaponHolder = new THREE.Group();
-weaponHolder.position.set(0.28, -0.26, -0.45);
+weaponHolder.position.set(DEFAULT_WEAPON_POS.x, DEFAULT_WEAPON_POS.y, DEFAULT_WEAPON_POS.z);
 camera.add(weaponHolder);
+
+let activeViewMixer = null;
+let activeViewActions = {};
+let activeViewIsGlb = false;
+let shootAnimToggle = 0;
+
+function stopViewAnimations() {
+  if (activeViewMixer) {
+    activeViewMixer.stopAllAction();
+  }
+  activeViewMixer = null;
+  activeViewActions = {};
+  activeViewIsGlb = false;
+}
+
+function findClipByKeywords(clips, keywords) {
+  if (!Array.isArray(clips) || clips.length === 0) return null;
+  const lowerKeywords = keywords.map(k => k.toLowerCase());
+  for (const kw of lowerKeywords) {
+    const exact = clips.find(c => (c.name || '').toLowerCase() === kw);
+    if (exact) return exact;
+  }
+  for (const kw of lowerKeywords) {
+    const partial = clips.find(c => (c.name || '').toLowerCase().includes(kw));
+    if (partial) return partial;
+  }
+  return null;
+}
+
+function playM249Animation(type) {
+  if (!activeViewIsGlb || !activeViewMixer) return;
+
+  let clip = null;
+  if (type === 'inspect') {
+    clip = activeViewActions.inspectClip;
+  } else if (type === 'reload') {
+    clip = activeViewActions.reloadClip;
+  } else if (type === 'draw') {
+    clip = activeViewActions.drawClip;
+  } else if (type === 'shoot') {
+    const c1 = activeViewActions.shoot1Clip;
+    const c2 = activeViewActions.shoot2Clip;
+    if (c1 && c2) {
+      clip = shootAnimToggle % 2 === 0 ? c1 : c2;
+      shootAnimToggle += 1;
+    } else {
+      clip = c1 || c2;
+    }
+  } else if (type === 'idle') {
+    clip = activeViewActions.idleClip;
+  }
+
+  if (!clip) return;
+
+  activeViewMixer.stopAllAction();
+  const action = activeViewMixer.clipAction(clip);
+  action.reset();
+
+  if (type === 'idle') {
+    action.setLoop(THREE.LoopRepeat, Infinity);
+    action.clampWhenFinished = false;
+  } else {
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = true;
+  }
+
+  action.play();
+
+  if (type !== 'idle' && activeViewActions.idleClip) {
+    const onFinished = e => {
+      if (e.action === action) {
+        activeViewMixer.removeEventListener('finished', onFinished);
+        const idleAct = activeViewMixer.clipAction(activeViewActions.idleClip);
+        idleAct.reset().setLoop(THREE.LoopRepeat, Infinity).play();
+      }
+    };
+    activeViewMixer.addEventListener('finished', onFinished);
+  }
+}
+
+function triggerM249Inspect() {
+  if (getActiveItem().id !== 'm249' || !playerState.alive) return;
+  if (activeViewIsGlb && activeViewActions.inspectClip) {
+    playM249Animation('inspect');
+  } else {
+    recoilAnim = 1.0;
+    showHitMessage('Осмотр M249', '#64b5f6');
+  }
+}
+
+inspectBtn.onclick = triggerM249Inspect;
+
+let cachedM249Gltf = null;
+let m249LoadingPromise = null;
+const gltfLoader = typeof THREE.GLTFLoader === 'function' ? new THREE.GLTFLoader() : null;
+
+function loadM249Gltf() {
+  if (cachedM249Gltf) return Promise.resolve(cachedM249Gltf);
+  if (m249LoadingPromise) return m249LoadingPromise;
+  if (!gltfLoader) return Promise.resolve(null);
+
+  m249LoadingPromise = new Promise(resolve => {
+    gltfLoader.load(
+      '/v_m249.glb',
+      gltf => {
+        gltf.scene.traverse(obj => {
+          if (obj.isMesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+            if (obj.material) {
+              obj.material.side = THREE.DoubleSide;
+            }
+          }
+        });
+        cachedM249Gltf = gltf;
+        resolve(gltf);
+      },
+      undefined,
+      () => {
+        resolve(null);
+      }
+    );
+  });
+
+  return m249LoadingPromise;
+}
+
+// Предзагружаем v_m249.glb в фоне
+loadM249Gltf();
 
 function createKnifeModel() {
   const g = new THREE.Group();
@@ -758,7 +890,7 @@ function createAWPModel() {
   return g;
 }
 
-function createM249Model() {
+function createM249FallbackModel() {
   const g = new THREE.Group();
   const metal = new THREE.MeshStandardMaterial({ color: 0x343a40, metalness: 0.75, roughness: 0.35 });
   const boxMag = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.11, 0.11), new THREE.MeshStandardMaterial({ color: 0x495057, roughness: 0.6 }));
@@ -792,7 +924,7 @@ const modelFactories = {
   deagle: createDeagleModel,
   ak47: createAK47Model,
   awp: createAWPModel,
-  m249: createM249Model,
+  m249: createM249FallbackModel,
   he_grenade: () => createGrenadeModel(0x3b6e2c),
   smoke_grenade: () => createGrenadeModel(0x5c6670),
   flashbang: () => createGrenadeModel(0xd9dee3),
@@ -805,8 +937,56 @@ function buildItemModel(itemId) {
 }
 
 let currentWeaponMesh = null;
+let equipToken = 0;
+
 function equipItemModel(itemId) {
-  if (currentWeaponMesh) weaponHolder.remove(currentWeaponMesh);
+  const token = ++equipToken;
+  stopViewAnimations();
+  if (currentWeaponMesh) {
+    weaponHolder.remove(currentWeaponMesh);
+    currentWeaponMesh = null;
+  }
+
+  if (itemId === 'm249') {
+    weaponHolder.position.set(M249_GLB_POS.x, M249_GLB_POS.y, M249_GLB_POS.z);
+    weaponHolder.rotation.set(0, 0, 0);
+
+    loadM249Gltf().then(gltf => {
+      if (token !== equipToken || getActiveItem().id !== 'm249') return;
+      if (gltf) {
+        const cloned = gltf.scene.clone(true);
+        weaponHolder.add(cloned);
+        currentWeaponMesh = cloned;
+
+        const clips = gltf.animations || [];
+        if (clips.length > 0) {
+          activeViewMixer = new THREE.AnimationMixer(cloned);
+          activeViewIsGlb = true;
+          activeViewActions = {
+            idleClip: findClipByKeywords(clips, ['idle']),
+            shoot1Clip: findClipByKeywords(clips, ['shoot1', 'fire1', 'shoot']),
+            shoot2Clip: findClipByKeywords(clips, ['shoot2', 'fire2']),
+            reloadClip: findClipByKeywords(clips, ['reload']),
+            drawClip: findClipByKeywords(clips, ['draw', 'deploy']),
+            inspectClip: findClipByKeywords(clips, ['inspect'])
+          };
+          if (activeViewActions.drawClip) {
+            playM249Animation('draw');
+          } else if (activeViewActions.idleClip) {
+            playM249Animation('idle');
+          }
+        }
+      } else {
+        weaponHolder.position.set(DEFAULT_WEAPON_POS.x, DEFAULT_WEAPON_POS.y, DEFAULT_WEAPON_POS.z);
+        currentWeaponMesh = createM249FallbackModel();
+        weaponHolder.add(currentWeaponMesh);
+      }
+    });
+    return;
+  }
+
+  weaponHolder.position.set(DEFAULT_WEAPON_POS.x, DEFAULT_WEAPON_POS.y, DEFAULT_WEAPON_POS.z);
+  weaponHolder.rotation.set(0, 0, 0);
   currentWeaponMesh = buildItemModel(itemId);
   weaponHolder.add(currentWeaponMesh);
 }
@@ -972,7 +1152,7 @@ function spawnBullet(origin, dir, weapon, isLocal = true) {
 
 const activeGrenades = [];
 const smokeClouds = [];
-const fireZones = []; // { group, pos, radius, expiresAt, nextTickAt, dmgPerTick, isLocalOwner }
+const fireZones = [];
 const flashOverlay = document.getElementById('flash-overlay');
 let flashHideTimer = null;
 
@@ -1236,6 +1416,9 @@ function reloadActiveWeapon() {
   a.carried -= take;
   saveProgress();
   updateHUD();
+  if (item.id === 'm249') {
+    playM249Animation('reload');
+  }
   showHitMessage('Перезарядка завершена', '#64b5f6');
 }
 
@@ -1291,6 +1474,9 @@ function tryShoot() {
 
   lastShotTime = now;
   recoilAnim = 1.0;
+  if (item.id === 'm249') {
+    playM249Animation('shoot');
+  }
   a.loaded -= 1;
   saveProgress();
   updateHUD();
@@ -1353,7 +1539,7 @@ function checkCollision(x, z) {
 }
 
 // ================= ЧАТ НА СЕРВЕРЕ (УДАЛЕНИЕ ЧЕРЕЗ 3 МИНУТЫ) =================
-const CHAT_TTL_MS = 3 * 60 * 1000; // 180 000 мс = 3 минуты
+const CHAT_TTL_MS = 3 * 60 * 1000;
 const chatBox = document.getElementById('chat-box');
 const chatMessagesEl = document.getElementById('chat-messages');
 const chatForm = document.getElementById('chat-form');
@@ -1504,6 +1690,7 @@ window.addEventListener('keydown', e => {
   }
   if (e.code === 'KeyR') reloadActiveWeapon();
   if (e.code === 'KeyZ') cycleAwpZoom();
+  if (e.code === 'KeyI') triggerM249Inspect();
   if (e.code.startsWith('Digit')) {
     const idx = parseInt(e.code.replace('Digit', ''), 10) - 1;
     if (idx >= 0 && idx < playerState.inventory.length) selectSlot(idx);
@@ -2049,6 +2236,10 @@ function animate() {
   const dt = Math.min((now - prevTime) / 1000, 0.05);
   prevTime = now;
 
+  if (activeViewMixer) {
+    activeViewMixer.update(dt);
+  }
+
   if (gameMode) {
     const activeItem = getActiveItem();
 
@@ -2059,10 +2250,10 @@ function animate() {
     if (recoilAnim > 0) {
       recoilAnim = Math.max(0, recoilAnim - dt * 8);
       if (activeItem.id === 'knife') {
-        weaponHolder.position.z = -0.45 - Math.sin(recoilAnim * Math.PI) * 0.25;
+        weaponHolder.position.z = DEFAULT_WEAPON_POS.z - Math.sin(recoilAnim * Math.PI) * 0.25;
         weaponHolder.rotation.x = -Math.sin(recoilAnim * Math.PI) * 0.5;
-      } else {
-        weaponHolder.position.z = -0.45 + recoilAnim * 0.07;
+      } else if (!activeViewIsGlb) {
+        weaponHolder.position.z = DEFAULT_WEAPON_POS.z + recoilAnim * 0.07;
         weaponHolder.rotation.x = recoilAnim * 0.14;
       }
     }
